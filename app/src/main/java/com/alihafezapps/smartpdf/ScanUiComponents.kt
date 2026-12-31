@@ -60,12 +60,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -80,6 +82,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -318,8 +322,12 @@ fun SignaturePadDialog(
 }
 
 /**
- * Adobe-Scan-Style Interactive 4-Corner Document Edge & Perspective Correction Dialog.
- * Supports dragging all 4 corners smoothly with your finger + 1-tap Auto Detect + Full Frame reset.
+ * Adobe-Scan-Style Interactive 4-Corner Document Edge & Perspective Correction Dialog (v1.1.1).
+ * Features:
+ * - Wide dark preview with padded handle margin so corner handles at 0%/100% are never clipped.
+ * - Drag any of the 4 corner circles OR any of the 4 edge midpoints smoothly.
+ * - Live 2.5x circular magnifying loupe with crosshair while dragging a corner.
+ * - 1-tap Auto Detect + Full Frame reset + optional "+ Next Page" batch scanning.
  */
 @Composable
 fun QuadCropDialog(
@@ -338,7 +346,8 @@ fun QuadCropDialog(
     var tr by remember(page.id) { mutableStateOf(initQuad.tr) }
     var br by remember(page.id) { mutableStateOf(initQuad.br) }
     var bl by remember(page.id) { mutableStateOf(initQuad.bl) }
-    var activeCorner by remember { mutableIntStateOf(-1) } // 0=TL, 1=TR, 2=BR, 3=BL
+    // 0..3 = corners (TL, TR, BR, BL); 4..7 = edge midpoints (Top, Right, Bottom, Left)
+    var activeHandle by remember { mutableIntStateOf(-1) }
     var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
     var detecting by remember { mutableStateOf(false) }
 
@@ -348,31 +357,46 @@ fun QuadCropDialog(
             ImageAndPdfEngine.renderProcessedPage(
                 ctx = ctx,
                 page = page.copy(filter = ScanFilter.ORIGINAL, hasSignature = false),
-                maxDimPx = 900,
+                maxDimPx = 1000,
                 applyQuad = false
             )
         }
     }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        title = { Text(s.quadCropTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .clip(RoundedCornerShape(24.dp)),
+            shape = RoundedCornerShape(24.dp),
+            color = pal.card,
+            border = BorderStroke(1.dp, pal.border)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(s.quadCropTitle, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text(s.quadCropHint, color = pal.sub, fontSize = 11.sp, lineHeight = 16.sp)
-                // Always LTR inside image geometry box so touch X matches Canvas X in both AR & EN!
+
+                // Always LTR inside image geometry container so touch X matches Canvas X in both AR & EN!
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(320.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF070D16)),
+                            .height(390.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF070D16))
+                            .padding(18.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         val bmp = previewBmp
                         if (bmp != null && !bmp.isRecycled) {
-                            val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1)).coerceIn(0.45f, 2.0f)
+                            val imgBmp = remember(bmp) { bmp.asImageBitmap() }
+                            val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1)).coerceIn(0.42f, 2.1f)
                             Box(
                                 modifier = Modifier
                                     .aspectRatio(ratio)
@@ -382,40 +406,67 @@ fun QuadCropDialog(
                                             onDragStart = { pos ->
                                                 val w = boxSize.width.coerceAtLeast(1).toFloat()
                                                 val h = boxSize.height.coerceAtLeast(1).toFloat()
-                                                val pts = listOf(tl, tr, br, bl)
+                                                val corners = listOf(tl, tr, br, bl)
+                                                val mids = listOf(
+                                                    NormPoint((tl.x + tr.x) * 0.5f, (tl.y + tr.y) * 0.5f),
+                                                    NormPoint((tr.x + br.x) * 0.5f, (tr.y + br.y) * 0.5f),
+                                                    NormPoint((br.x + bl.x) * 0.5f, (br.y + bl.y) * 0.5f),
+                                                    NormPoint((bl.x + tl.x) * 0.5f, (bl.y + tl.y) * 0.5f)
+                                                )
                                                 var bestIdx = -1
                                                 var bestDist = Float.MAX_VALUE
-                                                pts.forEachIndexed { idx, p ->
+                                                // Prefer corners slightly over midpoints
+                                                corners.forEachIndexed { idx, p ->
                                                     val d = hypot(pos.x - p.x * w, pos.y - p.y * h)
-                                                    if (d < bestDist) {
-                                                        bestDist = d
-                                                        bestIdx = idx
+                                                    if (d < bestDist) { bestDist = d; bestIdx = idx }
+                                                }
+                                                if (bestDist > 95f) {
+                                                    mids.forEachIndexed { idx, p ->
+                                                        val d = hypot(pos.x - p.x * w, pos.y - p.y * h)
+                                                        if (d < bestDist) { bestDist = d; bestIdx = 4 + idx }
                                                     }
                                                 }
-                                                activeCorner = if (bestDist <= 140f) bestIdx else -1
+                                                activeHandle = if (bestDist <= 145f) bestIdx else -1
                                             },
-                                            onDrag = { change, _ ->
-                                                if (activeCorner < 0) return@detectDragGestures
+                                            onDrag = { change, dragAmount ->
+                                                if (activeHandle < 0) return@detectDragGestures
                                                 change.consume()
                                                 val w = boxSize.width.coerceAtLeast(1).toFloat()
                                                 val h = boxSize.height.coerceAtLeast(1).toFloat()
                                                 val nx = (change.position.x / w).coerceIn(0f, 1f)
                                                 val ny = (change.position.y / h).coerceIn(0f, 1f)
-                                                val np = NormPoint(nx, ny)
-                                                when (activeCorner) {
-                                                    0 -> tl = np
-                                                    1 -> tr = np
-                                                    2 -> br = np
-                                                    3 -> bl = np
+                                                val dx = dragAmount.x / w
+                                                val dy = dragAmount.y / h
+                                                when (activeHandle) {
+                                                    0 -> tl = NormPoint(nx, ny)
+                                                    1 -> tr = NormPoint(nx, ny)
+                                                    2 -> br = NormPoint(nx, ny)
+                                                    3 -> bl = NormPoint(nx, ny)
+                                                    4 -> { // Top edge
+                                                        tl = NormPoint(tl.x, (tl.y + dy).coerceIn(0f, 1f))
+                                                        tr = NormPoint(tr.x, (tr.y + dy).coerceIn(0f, 1f))
+                                                    }
+                                                    5 -> { // Right edge
+                                                        tr = NormPoint((tr.x + dx).coerceIn(0f, 1f), tr.y)
+                                                        br = NormPoint((br.x + dx).coerceIn(0f, 1f), br.y)
+                                                    }
+                                                    6 -> { // Bottom edge
+                                                        br = NormPoint(br.x, (br.y + dy).coerceIn(0f, 1f))
+                                                        bl = NormPoint(bl.x, (bl.y + dy).coerceIn(0f, 1f))
+                                                    }
+                                                    7 -> { // Left edge
+                                                        tl = NormPoint((tl.x + dx).coerceIn(0f, 1f), tl.y)
+                                                        bl = NormPoint((bl.x + dx).coerceIn(0f, 1f), bl.y)
+                                                    }
                                                 }
                                             },
-                                            onDragEnd = { activeCorner = -1 },
-                                            onDragCancel = { activeCorner = -1 }
+                                            onDragEnd = { activeHandle = -1 },
+                                            onDragCancel = { activeHandle = -1 }
                                         )
                                     }
                             ) {
                                 Image(
-                                    bitmap = bmp.asImageBitmap(),
+                                    bitmap = imgBmp,
                                     contentDescription = null,
                                     contentScale = ContentScale.FillBounds,
                                     modifier = Modifier.fillMaxSize()
@@ -433,17 +484,35 @@ fun QuadCropDialog(
                                         lineTo(p3.x, p3.y)
                                         close()
                                     }
-                                    // Semi-transparent cyan highlight fill + crisp glowing border
                                     drawPath(polyPath, color = Color(0xFF0EA5E9).copy(alpha = 0.14f))
                                     drawPath(
                                         polyPath,
                                         color = Color(0xFF38BDF8),
                                         style = Stroke(width = 5f, join = StrokeJoin.Round)
                                     )
-                                    // Draw 4 draggable corner handles
+
+                                    // Subtle edge midpoint handles (Adobe Scan style)
+                                    val midOffsets = listOf(
+                                        Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f),
+                                        Offset((p1.x + p2.x) * 0.5f, (p1.y + p2.y) * 0.5f),
+                                        Offset((p2.x + p3.x) * 0.5f, (p2.y + p3.y) * 0.5f),
+                                        Offset((p3.x + p0.x) * 0.5f, (p3.y + p0.y) * 0.5f)
+                                    )
+                                    midOffsets.forEachIndexed { idx, mp ->
+                                        val isActive = activeHandle == (4 + idx)
+                                        val r = if (isActive) 15f else 11f
+                                        drawCircle(
+                                            color = if (isActive) Color(0xFFF59E0B) else Color(0xFF0EA5E9),
+                                            radius = r,
+                                            center = mp
+                                        )
+                                        drawCircle(color = Color.White, radius = r - 4f, center = mp)
+                                    }
+
+                                    // 4 draggable corner handles
                                     listOf(p0, p1, p2, p3).forEachIndexed { idx, pt ->
-                                        val isActive = activeCorner == idx
-                                        val outerR = if (isActive) 28f else 20f
+                                        val isActive = activeHandle == idx
+                                        val outerR = if (isActive) 28f else 21f
                                         drawCircle(
                                             color = if (isActive) Color(0xFFF59E0B) else Color(0xFF0EA5E9),
                                             radius = outerR,
@@ -453,6 +522,66 @@ fun QuadCropDialog(
                                             color = Color.White,
                                             radius = outerR - 6f,
                                             center = pt
+                                        )
+                                    }
+
+                                    // Live 2.5x Circular Magnifying Loupe when dragging a corner!
+                                    if (activeHandle in 0..3) {
+                                        val normPt = when (activeHandle) {
+                                            0 -> tl; 1 -> tr; 2 -> br; else -> bl
+                                        }
+                                        val loupeRadius = (minOf(size.width, size.height) * 0.19f).coerceIn(58f, 92f)
+                                        val placeRight = normPt.x < 0.5f
+                                        val lCx = if (placeRight) size.width - loupeRadius - 12f else loupeRadius + 12f
+                                        val lCy = loupeRadius + 12f
+                                        val circlePath = Path().apply {
+                                            addOval(
+                                                Rect(
+                                                    lCx - loupeRadius,
+                                                    lCy - loupeRadius,
+                                                    lCx + loupeRadius,
+                                                    lCy + loupeRadius
+                                                )
+                                            )
+                                        }
+                                        val bw = bmp.width
+                                        val bh = bmp.height
+                                        val srcDim = (minOf(bw, bh) * 0.24f).roundToInt().coerceIn(60, minOf(bw, bh))
+                                        val cxBmp = (normPt.x * bw).roundToInt()
+                                        val cyBmp = (normPt.y * bh).roundToInt()
+                                        val srcX = (cxBmp - srcDim / 2).coerceIn(0, (bw - srcDim).coerceAtLeast(0))
+                                        val srcY = (cyBmp - srcDim / 2).coerceIn(0, (bh - srcDim).coerceAtLeast(0))
+                                        val dstLeft = (lCx - loupeRadius).roundToInt()
+                                        val dstTop = (lCy - loupeRadius).roundToInt()
+                                        val dstDim = (loupeRadius * 2f).roundToInt()
+
+                                        clipPath(circlePath) {
+                                            drawRect(
+                                                color = Color(0xFF070D16),
+                                                topLeft = Offset(lCx - loupeRadius, lCy - loupeRadius),
+                                                size = androidx.compose.ui.geometry.Size(loupeRadius * 2f, loupeRadius * 2f)
+                                            )
+                                            drawImage(
+                                                image = imgBmp,
+                                                srcOffset = IntOffset(srcX, srcY),
+                                                srcSize = IntSize(srcDim, srcDim),
+                                                dstOffset = IntOffset(dstLeft, dstTop),
+                                                dstSize = IntSize(dstDim, dstDim)
+                                            )
+                                            // Precision crosshair at the exact corner pixel inside loupe
+                                            val relX = ((cxBmp - srcX).toFloat() / srcDim.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                            val relY = ((cyBmp - srcY).toFloat() / srcDim.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                            val chX = (lCx - loupeRadius) + relX * (loupeRadius * 2f)
+                                            val chY = (lCy - loupeRadius) + relY * (loupeRadius * 2f)
+                                            drawLine(Color(0xFFF59E0B), Offset(chX - 20f, chY), Offset(chX + 20f, chY), strokeWidth = 3f)
+                                            drawLine(Color(0xFFF59E0B), Offset(chX, chY - 20f), Offset(chX, chY + 20f), strokeWidth = 3f)
+                                            drawCircle(Color(0xFF38BDF8), radius = 6f, center = Offset(chX, chY), style = Stroke(2.5f))
+                                        }
+                                        drawCircle(
+                                            color = Color(0xFFF59E0B),
+                                            radius = loupeRadius,
+                                            center = Offset(lCx, lCy),
+                                            style = Stroke(width = 4.5f)
                                         )
                                     }
                                 }
@@ -503,26 +632,32 @@ fun QuadCropDialog(
                         Text(s.fullFrameBtn, fontSize = 12.sp, maxLines = 1)
                     }
                 }
-            }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (showScanNextButton && onApplyAndScanNext != null) {
-                    OutlinedButton(
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        onClick = { onApplyAndScanNext(DocQuad(tl, tr, br, bl).sanitized()) }
-                    ) { Text(s.saveAndNextPage, fontSize = 12.sp) }
+
+                // Bottom action row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = onDismiss) { Text(s.cancel) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (showScanNextButton && onApplyAndScanNext != null) {
+                            OutlinedButton(
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                onClick = { onApplyAndScanNext(DocQuad(tl, tr, br, bl).sanitized()) }
+                            ) { Text(s.saveAndNextPage, fontSize = 12.sp) }
+                        }
+                        Button(
+                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            onClick = { onApply(DocQuad(tl, tr, br, bl).sanitized()) }
+                        ) { Text(s.save) }
+                    }
                 }
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
-                    shape = RoundedCornerShape(12.dp),
-                    onClick = { onApply(DocQuad(tl, tr, br, bl).sanitized()) }
-                ) { Text(s.save) }
             }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(s.cancel) } }
-    )
+        }
+    }
 }
 
 /**

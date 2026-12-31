@@ -267,4 +267,54 @@ class SmartPdfEngineTest {
         assertEquals(0.22f, lp.sigCenterX, 0.002f)
         assertEquals(0.88f, lp.sigCenterY, 0.002f)
     }
+
+    @Test
+    fun autoEdgeDetectorArgbFindsDarkColoredNotebookOnBrightStripedBackground() {
+        val w = 220
+        val h = 280
+        fun rgb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+        val pixels = IntArray(w * h)
+        // Bright striped bedsheet + dark brown blanket in top-left corner + dark shadow at bottom
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val stripe = ((x + y) % 14) < 3
+                var c = if (stripe) rgb(188, 194, 190) else rgb(214, 218, 216)
+                if (x + y < 120) c = rgb(58, 34, 18) // dark brown blanket top-left
+                if (y > 264) c = rgb(16, 16, 18) // bottom shadow
+                pixels[y * w + x] = c
+            }
+        }
+        // Dark purple notebook in the middle with subtle white logo text
+        val tlX = 48f; val tlY = 70f
+        val trX = 172f; val trY = 66f
+        val brX = 180f; val brY = 250f
+        val blX = 44f; val blY = 246f
+        fun cross(ax: Float, ay: Float, bx: Float, by: Float, px: Float, py: Float): Float =
+            (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val px = x.toFloat(); val py = y.toFloat()
+                val inside = cross(tlX, tlY, trX, trY, px, py) >= 0f &&
+                    cross(trX, trY, brX, brY, px, py) >= 0f &&
+                    cross(brX, brY, blX, blY, px, py) >= 0f &&
+                    cross(blX, blY, tlX, tlY, px, py) >= 0f
+                if (inside) {
+                    val isLogo = (y in 150..168 && x in 80..140 && (x % 4 < 2))
+                    pixels[y * w + x] = if (isLogo) rgb(210, 210, 220) else rgb(76, 62, 112)
+                }
+            }
+        }
+
+        val detected = DocumentEdgeDetector.detectFromArgb(pixels, w, h)
+        assertFalse("Should lock onto the purple notebook, not the full frame", detected.isFull)
+        assertTrue("Detected quad must be convex", detected.isConvex())
+        assertEquals(tlX / w, detected.tl.x, 0.035f)
+        assertEquals(tlY / h, detected.tl.y, 0.035f)
+        assertEquals(trX / w, detected.tr.x, 0.035f)
+        assertEquals(trY / h, detected.tr.y, 0.035f)
+        assertEquals(brX / w, detected.br.x, 0.035f)
+        assertEquals(brY / h, detected.br.y, 0.035f)
+        assertEquals(blX / w, detected.bl.x, 0.035f)
+        assertEquals(blY / h, detected.bl.y, 0.035f)
+    }
 }

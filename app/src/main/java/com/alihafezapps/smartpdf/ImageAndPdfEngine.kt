@@ -153,15 +153,7 @@ object ImageAndPdfEngine {
         bmp.getPixels(pixels, 0, w, 0, 0, w, h)
         bmp.recycle()
 
-        val gray = IntArray(w * h)
-        for (i in pixels.indices) {
-            val px = pixels[i]
-            val r = (px shr 16) and 0xFF
-            val g = (px shr 8) and 0xFF
-            val b = px and 0xFF
-            gray[i] = (r * 77 + g * 150 + b * 29) shr 8
-        }
-        DocumentEdgeDetector.detectFromGrayscale(gray, w, h)
+        DocumentEdgeDetector.detectFromArgb(pixels, w, h)
     }.getOrDefault(DocQuad.FULL)
 
     /** Import pages from an existing PDF using Android's built-in PdfRenderer (100% offline). */

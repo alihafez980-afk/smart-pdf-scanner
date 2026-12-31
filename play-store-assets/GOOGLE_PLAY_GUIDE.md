@@ -4,15 +4,15 @@
 
 | الملف | المواصفات | الاستخدام في Play Console |
 |---|---|---|
-| `smart-pdf-play-1.1.0.aab` | `3.8 MB` · `targetSdk 36` · `minSdk 26` · `16 KB` متوافق · بدون `INTERNET` | **الإنتاج / الاختبار المغلق (App Bundle)** |
+| `smart-pdf-play-1.1.1.aab` | `3.8 MB` · `targetSdk 36` · `minSdk 26` · `16 KB` متوافق · بدون `INTERNET` | **الإنتاج / الاختبار المغلق (App Bundle)** |
 | `icon-512x512.png` | `512 × 512` PNG | **أيقونة التطبيق (App icon)** |
 | `feature-graphic-1024x500.png` | `1024 × 500` PNG | **الصورة المميزة (Feature graphic)** |
 | `screenshot-1-docs.png` .. `screenshot-4-settings.png` | `1080 × 1920` PNG (4 لقطات عربية) | **لقطات شاشة الهاتف (Phone screenshots)** |
 
 ## بيانات البناء والتحقق
 - **معرّف الحزمة (Application ID):** `com.alihafezapps.smartpdf`
-- **الإصدار:** `1.1.0` (`versionCode = 2`)
-- **بصمة ملف AAB (SHA-256):** `de31b03f7e760716e9b3846b9b103d4be55471fd20702ad8abf6e3b9e7a99040`
+- **الإصدار:** `1.1.1` (`versionCode = 3`)
+- **بصمة ملف AAB (SHA-256):** `c1b7c07e5d8bdace00fff6d3b84f29257c22e1a4a66bbc4ae6b65016732923de`
 - **بصمة شهادة التوقيع (SHA-256):** `549643e5bfe905b069308178311ca20bca46a0f32c694e25ffa3c888e67d690f`
 - **الصلاحيات في نسخة Google Play:** فقط `USE_BIOMETRIC` (لقفل الخزنة بالبصمة اختياريًا) — **لا توجد صلاحية `INTERNET` ولا حتى صلاحية `CAMERA` مباشرة** (يعتمد على كاميرا النظام الآمنة عبر `FileProvider`).
 
