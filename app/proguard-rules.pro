@@ -1,0 +1,5 @@
+-keep class com.alihafezapps.masarifi.MainActivity { *; }
+-keep class com.alihafezapps.masarifi.BillReminderReceiver { *; }
+-keep class com.alihafezapps.masarifi.BootReceiver { *; }
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile

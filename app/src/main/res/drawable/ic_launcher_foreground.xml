@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Properly centered inside the 66dp safe zone (21..87) -->
+    <!-- Scanner corner brackets -->
+    <path
+        android:pathData="M29,37 L29,29 L37,29 M71,29 L79,29 L79,37 M29,71 L29,79 L37,79 M71,79 L79,79 L79,71"
+        android:strokeColor="#FF38BDF8"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Crisp white document sheet with folded corner -->
+    <path
+        android:fillColor="#FFF8FAFC"
+        android:pathData="M38,34 L60,34 L70,44 L70,74 C70,75.5 68.8,76.5 67.3,76.5 L40.7,76.5 C39.2,76.5 38,75.5 38,74 Z" />
+    <path
+        android:fillColor="#FFBAE6FD"
+        android:pathData="M60,34 L60,44 L70,44 Z" />
+
+    <!-- Document text lines -->
+    <path
+        android:fillColor="#FF94A3B8"
+        android:pathData="M43,48 L56,48 L56,50.8 L43,50.8 Z M43,54 L65,54 L65,56.8 L43,56.8 Z" />
+
+    <!-- Glowing cyan laser scan beam across document -->
+    <path
+        android:fillColor="#FF0EA5E9"
+        android:pathData="M32,59 L76,59 L76,62.4 L32,62.4 Z" />
+
+    <!-- Warm amber PDF badge pill at bottom of document -->
+    <path
+        android:fillColor="#FFF59E0B"
+        android:pathData="M43,66 L65,66 C66.2,66 67,66.8 67,68 L67,71.5 C67,72.7 66.2,73.5 65,73.5 L43,73.5 C41.8,73.5 41,72.7 41,71.5 L41,68 C41,66.8 41.8,66 43,66 Z" />
+</vector>

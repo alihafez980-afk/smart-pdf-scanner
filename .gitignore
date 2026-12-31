@@ -1,0 +1,31 @@
+# Android / Gradle build artifacts
+*.apk
+*.ap_
+*.aab
+!play-store-assets/*.aab
+*.dex
+*.class
+bin/
+gen/
+out/
+build/
+app/build/
+.gradle/
+.kotlin/
+.cxx/
+captures/
+
+# IDE & local config
+.idea/
+*.iml
+local.properties
+.DS_Store
+Thumbs.db
+
+# Signing secrets (never commit)
+keystore.properties
+key.properties
+release-keystore/
+*.jks
+*.keystore
+*.hprof
