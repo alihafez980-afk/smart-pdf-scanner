@@ -1,5 +1,6 @@
 package com.alihafezapps.smartpdf
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -11,7 +12,6 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
@@ -23,6 +23,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.UUID
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -30,6 +31,8 @@ import kotlin.math.roundToInt
 object ImageAndPdfEngine {
     private const val MAX_IMPORT_DIM = 2200
     private const val MAX_PDF_IMPORT_PAGES = 40
+    private const val DETECT_MAX_DIM = 260
+    private const val CACHE_TTL_MS = 10L * 60L * 1000L
 
     fun docsDir(ctx: Context): File = File(ctx.filesDir, "docs").apply { mkdirs() }
     fun capturesDir(ctx: Context): File = File(ctx.cacheDir, "captures").apply { mkdirs() }
@@ -47,7 +50,34 @@ object ImageAndPdfEngine {
         return file to uri
     }
 
-    /** Import an image URI (camera or gallery), auto-fixing EXIF orientation & preventing OOM. */
+    /** Clean stale temporary shared exports & camera captures to prevent sensitive document residue in cache. */
+    fun cleanupTempCaches(ctx: Context, forceAll: Boolean = false): Long {
+        val now = System.currentTimeMillis()
+        var freed = 0L
+        listOf(capturesDir(ctx), exportsDir(ctx)).forEach { dir ->
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && (forceAll || now - f.lastModified() > CACHE_TTL_MS)) {
+                    val sz = f.length()
+                    if (f.delete()) freed += sz
+                }
+            }
+        }
+        return freed
+    }
+
+    /** Delete any unreferenced orphan page images inside files/docs/ that are not part of the active library. */
+    fun cleanupOrphanPages(ctx: Context, library: SmartPdfLibrary) {
+        val referenced = library.docs.flatMap { d -> d.pages.map { it.imageFileName } }.toHashSet()
+        val now = System.currentTimeMillis()
+        docsDir(ctx).listFiles()?.forEach { f ->
+            // Leave very recently created files (< 2 minutes) alone in case an import/ID dialog is in progress
+            if (f.isFile && !referenced.contains(f.name) && now - f.lastModified() > 120_000L) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    /** Import an image URI (camera or gallery), auto-fixing all 8 EXIF orientations & preventing OOM. */
     fun importImageFromUri(ctx: Context, uri: Uri): String? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -61,24 +91,13 @@ object ImageAndPdfEngine {
         val raw = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             ?: return null
 
-        val exifRot = runCatching {
+        val exifOrient = runCatching {
             ctx.contentResolver.openInputStream(uri)?.use { ins ->
-                when (ExifInterface(ins).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                    else -> 0f
-                }
-            } ?: 0f
-        }.getOrDefault(0f)
+                ExifInterface(ins).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-        val oriented = if (exifRot != 0f) {
-            val m = Matrix().apply { postRotate(exifRot) }
-            val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-            if (rotated !== raw) raw.recycle()
-            rotated
-        } else raw
-
+        val oriented = applyExifOrientation(raw, exifOrient)
         val scaled = scaleDownIfNeeded(oriented, MAX_IMPORT_DIM)
         val fileName = "pg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.jpg"
         val outFile = pageFile(ctx, fileName)
@@ -89,6 +108,23 @@ object ImageAndPdfEngine {
         fileName
     }.getOrNull()
 
+    private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+        val m = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { m.postRotate(90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_TRANSVERSE -> { m.postRotate(270f); m.postScale(-1f, 1f) }
+            else -> return src
+        }
+        val out = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+        if (out !== src) src.recycle()
+        return out
+    }
+
     /** Import an image file already written locally (e.g. from TakePicture). */
     fun importImageFromFile(ctx: Context, file: File): String? {
         if (!file.exists() || file.length() <= 0L) return null
@@ -97,6 +133,36 @@ object ImageAndPdfEngine {
         runCatching { file.delete() }
         return res
     }
+
+    /** Automatically detect document 4-corner quadrilateral (Adobe Scan style) from a stored page file. */
+    fun detectDocumentQuad(ctx: Context, fileName: String, rotationDeg: Int = 0): DocQuad = runCatching {
+        val f = pageFile(ctx, fileName)
+        if (!f.exists()) return DocQuad.FULL
+        val raw = decodeFileDownsampled(f, DETECT_MAX_DIM) ?: return DocQuad.FULL
+        val rot = ((rotationDeg % 360) + 360) % 360 / 90 * 90
+        val bmp = if (rot != 0) {
+            val m = Matrix().apply { postRotate(rot.toFloat()) }
+            val r = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+            if (r !== raw) raw.recycle()
+            r
+        } else raw
+
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        bmp.recycle()
+
+        val gray = IntArray(w * h)
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val r = (px shr 16) and 0xFF
+            val g = (px shr 8) and 0xFF
+            val b = px and 0xFF
+            gray[i] = (r * 77 + g * 150 + b * 29) shr 8
+        }
+        DocumentEdgeDetector.detectFromGrayscale(gray, w, h)
+    }.getOrDefault(DocQuad.FULL)
 
     /** Import pages from an existing PDF using Android's built-in PdfRenderer (100% offline). */
     fun importPdfPagesFromUri(ctx: Context, uri: Uri): List<String> = runCatching {
@@ -155,7 +221,6 @@ object ImageAndPdfEngine {
         canvas.drawBitmap(bBmp, null, rBot, paint)
         canvas.drawRect(rBot, borderPaint)
 
-        // Subtle center cut guideline
         val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(45, 148, 163, 184)
             strokeWidth = 2f
@@ -173,62 +238,60 @@ object ImageAndPdfEngine {
         outName
     }.getOrNull()
 
-    /** Render a DocPage with crop, rotation, document filter, and optional handwritten signature. */
+    /**
+     * Render a DocPage with:
+     * 1) Rotation (0/90/180/270)
+     * 2) 4-Point Perspective Dewarp (Matrix.setPolyToPoly) from DocQuad
+     * 3) Document enhancement filter (Magic / B&W / Grayscale / Lighten / Original)
+     * 4) Free-positioned handwritten signature PNG overlay
+     */
     fun renderProcessedPage(
         ctx: Context,
         page: DocPage,
         maxDimPx: Int,
-        signatureBitmap: Bitmap? = null
+        signatureBitmap: Bitmap? = null,
+        applyQuad: Boolean = true
     ): Bitmap? = runCatching {
         val f = pageFile(ctx, page.imageFileName)
         if (!f.exists()) return null
         val base = decodeFileDownsampled(f, maxDimPx) ?: return null
 
-        // 1. Apply normalized crop
-        val cr = page.crop.normalized()
-        val cropped = if (!cr.isFull) {
-            val x = (cr.left * base.width).roundToInt().coerceIn(0, base.width - 1)
-            val y = (cr.top * base.height).roundToInt().coerceIn(0, base.height - 1)
-            val cw = ((cr.right - cr.left) * base.width).roundToInt().coerceIn(1, base.width - x)
-            val ch = ((cr.bottom - cr.top) * base.height).roundToInt().coerceIn(1, base.height - y)
-            val c = Bitmap.createBitmap(base, x, y, cw, ch)
-            if (c !== base) base.recycle()
-            c
-        } else base
-
-        // 2. Apply rotation (0/90/180/270)
+        // 1. Apply rotation first so DocQuad coordinates always match the user's viewed orientation
         val rotDeg = page.safeRotation()
         val rotated = if (rotDeg != 0) {
             val m = Matrix().apply { postRotate(rotDeg.toFloat()) }
-            val r = Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, m, true)
-            if (r !== cropped) cropped.recycle()
+            val r = Bitmap.createBitmap(base, 0, 0, base.width, base.height, m, true)
+            if (r !== base) base.recycle()
             r
-        } else cropped
+        } else base
+
+        // 2. Apply 4-point perspective dewarp if quad is non-full
+        val quad = if (applyQuad) page.effectiveQuad() else DocQuad.FULL
+        val warped = if (!quad.isFull && quad.isConvex()) {
+            perspectiveDewarp(rotated, quad, maxDimPx)
+        } else rotated
+        if (warped !== rotated) rotated.recycle()
 
         // 3. Apply document enhancement filter
-        val filtered = Bitmap.createBitmap(rotated.width, rotated.height, Bitmap.Config.ARGB_8888)
+        val filtered = Bitmap.createBitmap(warped.width, warped.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(filtered)
         canvas.drawColor(Color.WHITE)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         colorMatrixForFilter(page.filter)?.let { cm ->
             paint.colorFilter = ColorMatrixColorFilter(cm)
         }
-        canvas.drawBitmap(rotated, 0f, 0f, paint)
-        rotated.recycle()
+        canvas.drawBitmap(warped, 0f, 0f, paint)
+        warped.recycle()
 
-        // 4. Overlay handwritten signature if enabled
+        // 4. Overlay handwritten signature at user's exact dragged position & chosen size
         if (page.hasSignature && signatureBitmap != null && !signatureBitmap.isRecycled) {
-            val sigW = (filtered.width * 0.30f).coerceIn(80f, filtered.width * 0.55f)
+            val sigW = (filtered.width * page.safeSigWidth()).coerceIn(64f, filtered.width * 0.70f)
             val sigAspect = signatureBitmap.height.toFloat() / max(1, signatureBitmap.width).toFloat()
-            val sigH = (sigW * sigAspect).coerceAtMost(filtered.height * 0.22f)
-            val padX = filtered.width * 0.06f
-            val padY = filtered.height * 0.05f
-            val left = when (page.signatureAnchor) {
-                SignatureAnchor.BOTTOM_LEFT -> padX
-                SignatureAnchor.BOTTOM_CENTER -> (filtered.width - sigW) / 2f
-                SignatureAnchor.BOTTOM_RIGHT -> filtered.width - sigW - padX
-            }
-            val top = (filtered.height - sigH - padY).coerceAtLeast(padY)
+            val sigH = (sigW * sigAspect).coerceAtMost(filtered.height * 0.35f)
+            val cx = page.safeSigX() * filtered.width
+            val cy = page.safeSigY() * filtered.height
+            val left = (cx - sigW / 2f).coerceIn(0f, (filtered.width - sigW).coerceAtLeast(0f))
+            val top = (cy - sigH / 2f).coerceIn(0f, (filtered.height - sigH).coerceAtLeast(0f))
             val dst = RectF(left, top, left + sigW, top + sigH)
             canvas.drawBitmap(signatureBitmap, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
         }
@@ -236,10 +299,45 @@ object ImageAndPdfEngine {
         filtered
     }.getOrNull()
 
+    /** Hardware-accelerated 4-point projective warp turning an angled desk photo into a flat rectangle. */
+    private fun perspectiveDewarp(src: Bitmap, quad: DocQuad, maxDimPx: Int): Bitmap {
+        val sw = src.width.toFloat()
+        val sh = src.height.toFloat()
+        val tlX = quad.tl.x * sw; val tlY = quad.tl.y * sh
+        val trX = quad.tr.x * sw; val trY = quad.tr.y * sh
+        val brX = quad.br.x * sw; val brY = quad.br.y * sh
+        val blX = quad.bl.x * sw; val blY = quad.bl.y * sh
+
+        val topW = hypot((trX - tlX).toDouble(), (trY - tlY).toDouble())
+        val botW = hypot((brX - blX).toDouble(), (brY - blY).toDouble())
+        val leftH = hypot((blX - tlX).toDouble(), (blY - tlY).toDouble())
+        val rightH = hypot((brX - trX).toDouble(), (brY - trY).toDouble())
+
+        var outW = max(topW, botW).roundToInt().coerceAtLeast(64)
+        var outH = max(leftH, rightH).roundToInt().coerceAtLeast(64)
+        val maxSide = max(outW, outH)
+        if (maxSide > maxDimPx) {
+            val scale = maxDimPx.toFloat() / maxSide.toFloat()
+            outW = (outW * scale).roundToInt().coerceAtLeast(64)
+            outH = (outH * scale).roundToInt().coerceAtLeast(64)
+        }
+
+        val srcPts = floatArrayOf(tlX, tlY, trX, trY, brX, brY, blX, blY)
+        val dstPts = floatArrayOf(0f, 0f, outW.toFloat(), 0f, outW.toFloat(), outH.toFloat(), 0f, outH.toFloat())
+        val matrix = Matrix()
+        if (!matrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)) {
+            return src
+        }
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(src, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        return out
+    }
+
     private fun colorMatrixForFilter(filter: ScanFilter): ColorMatrix? = when (filter) {
         ScanFilter.ORIGINAL -> null
         ScanFilter.MAGIC -> {
-            // Boost text contrast and push dull paper backgrounds cleanly toward white
             val contrast = 1.38f
             val translate = -28f
             val cmContrast = ColorMatrix(
@@ -255,7 +353,6 @@ object ImageAndPdfEngine {
             cmContrast
         }
         ScanFilter.BW_DOC -> {
-            // Crisp CamScanner-style high-contrast B&W document
             val gray = ColorMatrix().apply { setSaturation(0f) }
             val contrast = 2.45f
             val translate = -165f
@@ -312,7 +409,6 @@ object ImageAndPdfEngine {
 
             doc.pages.forEachIndexed { idx, page ->
                 val rendered = renderProcessedPage(ctx, page, doc.quality.maxDimPx, sigBmp) ?: return@forEachIndexed
-                // Re-compress via JPEG according to selected quality so output PDF stays compact
                 val baos = ByteArrayOutputStream()
                 rendered.compress(Bitmap.CompressFormat.JPEG, doc.quality.jpegQuality, baos)
                 val imgW = rendered.width
@@ -355,8 +451,8 @@ object ImageAndPdfEngine {
         }
     }
 
-    /** Create a temporary PDF file in cache/exports/ ready to share via FileProvider. */
     fun createShareablePdfFile(ctx: Context, doc: ScannedDoc): File? {
+        cleanupTempCaches(ctx, forceAll = false)
         val safeName = SmartPdfEngine.sanitizeExportFileName(doc.title, "pdf")
         val target = File(exportsDir(ctx), safeName)
         return try {
@@ -368,8 +464,8 @@ object ImageAndPdfEngine {
         }
     }
 
-    /** Create a temporary processed JPG file of a single page ready to share. */
     fun createShareableJpgFile(ctx: Context, page: DocPage, title: String, quality: PdfQuality): File? {
+        cleanupTempCaches(ctx, forceAll = false)
         val sigBmp = loadSignatureBitmap(ctx)
         return try {
             val bmp = renderProcessedPage(ctx, page, quality.maxDimPx, sigBmp) ?: return null
@@ -392,13 +488,15 @@ object ImageAndPdfEngine {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri(file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val chooser = Intent.createChooser(intent, chooserTitle).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val chooser = Intent.createChooser(intent, chooserTitle).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         runCatching { ctx.startActivity(chooser) }
     }
 
-    /** Save handwritten signature strokes (normalized 0..1 coordinates) as a crisp transparent PNG. */
     fun saveSignatureFromStrokes(
         ctx: Context,
         strokes: List<List<Pair<Float, Float>>>,

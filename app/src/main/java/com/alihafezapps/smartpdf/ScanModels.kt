@@ -76,6 +76,85 @@ data class CropRect(
 
     val isFull: Boolean
         get() = left <= 0.005f && top <= 0.005f && right >= 0.995f && bottom >= 0.995f
+
+    fun toQuad(): DocQuad {
+        val n = normalized()
+        return DocQuad(
+            tl = NormPoint(n.left, n.top),
+            tr = NormPoint(n.right, n.top),
+            br = NormPoint(n.right, n.bottom),
+            bl = NormPoint(n.left, n.bottom)
+        )
+    }
+}
+
+data class NormPoint(val x: Float, val y: Float) {
+    fun clamped(): NormPoint = NormPoint(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
+}
+
+/**
+ * 4-corner normalized quadrilateral (0..1) for Adobe-Scan-style auto edge detection
+ * and true perspective correction (dewarp via Matrix.setPolyToPoly).
+ */
+data class DocQuad(
+    val tl: NormPoint = NormPoint(0f, 0f),
+    val tr: NormPoint = NormPoint(1f, 0f),
+    val br: NormPoint = NormPoint(1f, 1f),
+    val bl: NormPoint = NormPoint(0f, 1f)
+) {
+    val isFull: Boolean
+        get() = tl.x <= 0.008f && tl.y <= 0.008f &&
+            tr.x >= 0.992f && tr.y <= 0.008f &&
+            br.x >= 0.992f && br.y >= 0.992f &&
+            bl.x <= 0.008f && bl.y >= 0.992f
+
+    fun sanitized(): DocQuad {
+        val pts = listOf(tl.clamped(), tr.clamped(), br.clamped(), bl.clamped())
+        // Re-order corners canonically: TL = min(x+y), BR = max(x+y), TR = max(x-y), BL = min(x-y)
+        val cTl = pts.minBy { it.x + it.y }
+        val cBr = pts.maxBy { it.x + it.y }
+        val rem = pts.toMutableList().apply { remove(cTl); remove(cBr) }
+        val cTr = if (rem.size == 2) rem.maxBy { it.x - it.y } else tr.clamped()
+        val cBl = if (rem.size == 2) rem.first { it !== cTr } else bl.clamped()
+        val cand = DocQuad(cTl, cTr, cBr, cBl)
+        return if (cand.isConvex() && cand.area() >= 0.03f) cand else FULL
+    }
+
+    /** Signed shoelace area in normalized [0..1]^2 units. */
+    fun area(): Float {
+        val a = (tl.x * tr.y - tr.x * tl.y) +
+            (tr.x * br.y - br.x * tr.y) +
+            (br.x * bl.y - bl.x * br.y) +
+            (bl.x * tl.y - tl.x * bl.y)
+        return kotlin.math.abs(a) * 0.5f
+    }
+
+    /** True if the 4 corners form a strictly convex clockwise quadrilateral in image coordinates. */
+    fun isConvex(): Boolean {
+        val p = arrayOf(tl, tr, br, bl)
+        var sign = 0
+        for (i in 0..3) {
+            val a = p[i]
+            val b = p[(i + 1) % 4]
+            val c = p[(i + 2) % 4]
+            val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            if (kotlin.math.abs(cross) < 1e-5f) return false
+            val s = if (cross > 0f) 1 else -1
+            if (sign == 0) sign = s else if (sign != s) return false
+        }
+        return true
+    }
+
+    fun boundingCropRect(): CropRect = CropRect(
+        left = minOf(tl.x, bl.x),
+        top = minOf(tl.y, tr.y),
+        right = maxOf(tr.x, br.x),
+        bottom = maxOf(bl.y, br.y)
+    ).normalized()
+
+    companion object {
+        val FULL = DocQuad()
+    }
 }
 
 enum class SignatureAnchor(val key: String) {
@@ -101,10 +180,18 @@ data class DocPage(
     val filter: ScanFilter = ScanFilter.MAGIC,
     val rotationDeg: Int = 0, // 0, 90, 180, 270
     val crop: CropRect = CropRect(),
+    val quad: DocQuad = crop.toQuad(),
     val hasSignature: Boolean = false,
-    val signatureAnchor: SignatureAnchor = SignatureAnchor.BOTTOM_RIGHT
+    val signatureAnchor: SignatureAnchor = SignatureAnchor.BOTTOM_RIGHT,
+    val sigCenterX: Float = 0.78f,
+    val sigCenterY: Float = 0.88f,
+    val sigWidthFrac: Float = 0.30f
 ) {
     fun safeRotation(): Int = ((rotationDeg % 360) + 360) % 360 / 90 * 90
+    fun effectiveQuad(): DocQuad = if (!quad.isFull) quad.sanitized() else crop.toQuad()
+    fun safeSigX(): Float = sigCenterX.coerceIn(0.08f, 0.92f)
+    fun safeSigY(): Float = sigCenterY.coerceIn(0.06f, 0.94f)
+    fun safeSigWidth(): Float = sigWidthFrac.coerceIn(0.14f, 0.60f)
 }
 
 data class DocFolder(
@@ -299,7 +386,8 @@ object SmartPdfEngine {
             val pagesArr = JsonArr()
             doc.pages.take(250).forEach { p ->
                 if (isSafeLocalFileName(p.imageFileName)) {
-                    val cr = p.crop.normalized()
+                    val q = p.effectiveQuad()
+                    val cr = q.boundingCropRect()
                     pagesArr.put(
                         JsonObj().apply {
                             put("id", sanitizeText(p.id, 48))
@@ -310,8 +398,19 @@ object SmartPdfEngine {
                             put("ct", cr.top.toDouble())
                             put("cr", cr.right.toDouble())
                             put("cb", cr.bottom.toDouble())
+                            put("qtlx", q.tl.x.toDouble())
+                            put("qtly", q.tl.y.toDouble())
+                            put("qtrx", q.tr.x.toDouble())
+                            put("qtry", q.tr.y.toDouble())
+                            put("qbrx", q.br.x.toDouble())
+                            put("qbry", q.br.y.toDouble())
+                            put("qblx", q.bl.x.toDouble())
+                            put("qbly", q.bl.y.toDouble())
                             put("sig", p.hasSignature)
                             put("sigAnchor", p.signatureAnchor.key)
+                            put("sigX", p.safeSigX().toDouble())
+                            put("sigY", p.safeSigY().toDouble())
+                            put("sigW", p.safeSigWidth().toDouble())
                         }
                     )
                 }
@@ -377,6 +476,23 @@ object SmartPdfEngine {
                             right = po.optFloat("cr", 1f),
                             bottom = po.optFloat("cb", 1f)
                         ).normalized()
+                        val hasQuad = po.keys().contains("qtlx") && po.keys().contains("qbrx")
+                        val quad = if (hasQuad) {
+                            DocQuad(
+                                tl = NormPoint(po.optFloat("qtlx", 0f), po.optFloat("qtly", 0f)),
+                                tr = NormPoint(po.optFloat("qtrx", 1f), po.optFloat("qtry", 0f)),
+                                br = NormPoint(po.optFloat("qbrx", 1f), po.optFloat("qbry", 1f)),
+                                bl = NormPoint(po.optFloat("qblx", 0f), po.optFloat("qbly", 1f))
+                            ).sanitized()
+                        } else {
+                            crop.toQuad()
+                        }
+                        val anchor = SignatureAnchor.fromKey(po.optString("sigAnchor"))
+                        val defaultSigX = when (anchor) {
+                            SignatureAnchor.BOTTOM_LEFT -> 0.22f
+                            SignatureAnchor.BOTTOM_CENTER -> 0.50f
+                            SignatureAnchor.BOTTOM_RIGHT -> 0.78f
+                        }
                         pages.add(
                             DocPage(
                                 id = sanitizeText(po.optString("id"), 48).ifEmpty { "p_${UUID.randomUUID().toString().take(8)}" },
@@ -384,8 +500,12 @@ object SmartPdfEngine {
                                 filter = ScanFilter.fromKey(po.optString("filter")),
                                 rotationDeg = po.optInt("rot", 0),
                                 crop = crop,
+                                quad = quad,
                                 hasSignature = po.optBoolean("sig", false),
-                                signatureAnchor = SignatureAnchor.fromKey(po.optString("sigAnchor"))
+                                signatureAnchor = anchor,
+                                sigCenterX = po.optFloat("sigX", defaultSigX).coerceIn(0.08f, 0.92f),
+                                sigCenterY = po.optFloat("sigY", 0.88f).coerceIn(0.06f, 0.94f),
+                                sigWidthFrac = po.optFloat("sigW", 0.30f).coerceIn(0.14f, 0.60f)
                             )
                         )
                     }

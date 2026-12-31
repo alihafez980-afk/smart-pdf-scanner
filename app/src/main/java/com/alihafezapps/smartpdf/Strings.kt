@@ -143,4 +143,23 @@ class SmartPdfStrings(val en: Boolean) {
     val later = if (en) "Later" else "لاحقاً"
     val privacyFootnote = if (en) "100% Offline, Ad-Free & Zero Forced Watermarks • Your documents never leave your device."
         else "يعمل 100% بدون إنترنت وبدون إعلانات وبدون علامات مائية إجبارية • مستنداتك تبقى على جهازك فقط."
+
+    // v1.1.0: Auto Document Detection, 4-Corner Perspective, Free-Drag Signature & Security Hygiene
+    val autoDetectEdgesLabel = if (en) "Auto-detect document edges (like Adobe Scan)" else "التحديد التلقائي لحواف المستند (مثل Adobe Scan)"
+    val autoDetectBtn = if (en) "Auto Detect" else "تحديد تلقائي"
+    val fullFrameBtn = if (en) "Full Frame" else "إطار كامل"
+    val quadCropTitle = if (en) "Adjust Document Corners (4 Points)" else "تحديد زوايا المستند (تصحيح المنظور)"
+    val quadCropHint = if (en) "Drag any of the 4 blue corners to straighten the document automatically."
+        else "اسحب أيًا من الزوايا الزرقاء الـ 4 لضبط حدود المستند وتصحيح ميلانه تلقائيًا."
+    val saveAndNextPage = if (en) "+ Next Page" else "+ صفحة تالية"
+    val autoDetectedToast = if (en) "Document edges detected automatically ✓" else "تم تحديد حواف المستند تلقائيًا ✓"
+
+    val moveSignBtn = if (en) "Move / Resize Signature" else "تحريك وحجم التوقيع"
+    val moveSignTitle = if (en) "Place Signature Anywhere" else "ضع التوقيع في أي مكان"
+    val moveSignHint = if (en) "Drag the signature with your finger anywhere on the page & adjust its size below."
+        else "اسحب التوقيع بإصبعك وضعه في أي مكان تريده على الصفحة وعدّل حجمه من الأسفل."
+    val signSizeLabel = if (en) "Signature size" else "حجم التوقيع"
+    val confirmDeletePage = if (en) "Delete this page from the document?" else "حذف هذه الصفحة من المستند؟"
+    val cleanCacheBtn = if (en) "Clear Temp Cache" else "تنظيف الملفات المؤقتة"
+    val cleanCacheDone = if (en) "Temporary cache cleared ✓" else "تم تنظيف الملفات المؤقتة ✓"
 }

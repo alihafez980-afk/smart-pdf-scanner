@@ -13,12 +13,14 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,7 +29,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
@@ -50,12 +54,12 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -67,16 +71,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 data class SmartPdfPalette(
     val bg: Color,
@@ -120,6 +129,7 @@ val LightPdfPal = SmartPdfPalette(
     border = Color(0xFFCBD5E1)
 )
 
+/** Flicker-free asynchronous page preview renderer: keeps previous bitmap visible while re-rendering. */
 @Composable
 fun AsyncPageImage(
     page: DocPage,
@@ -130,7 +140,7 @@ fun AsyncPageImage(
     pal: SmartPdfPalette
 ) {
     val ctx = LocalContext.current
-    var bmp by remember(page, maxDimPx, signatureReloadKey) { mutableStateOf<Bitmap?>(null) }
+    var bmp by remember(page.id) { mutableStateOf<Bitmap?>(null) }
 
     LaunchedEffect(page, maxDimPx, signatureReloadKey) {
         val loaded = withContext(Dispatchers.IO) {
@@ -139,7 +149,9 @@ fun AsyncPageImage(
             sig?.recycle()
             res
         }
-        bmp = loaded
+        if (loaded != null) {
+            bmp = loaded
+        }
     }
 
     val current = bmp
@@ -171,7 +183,7 @@ fun SignaturePadDialog(
     val ctx = LocalContext.current
     val strokes = remember { mutableStateListOf<List<Pair<Float, Float>>>() }
     var currentStroke by remember { mutableStateOf<List<Pair<Float, Float>>>(emptyList()) }
-    var inkColor by remember { mutableStateOf(Color(0xFF0F2C67)) } // Classic dark ink blue
+    var inkColor by remember { mutableStateOf(Color(0xFF0F2C67)) }
     var padSize by remember { mutableStateOf(IntSize(1, 1)) }
     val hasExisting = remember { ImageAndPdfEngine.hasSavedSignature(ctx) }
 
@@ -208,7 +220,6 @@ fun SignaturePadDialog(
                     }) { Text(s.clearSig, fontSize = 12.sp) }
                 }
 
-                // Drawing Pad (always crisp white paper background)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -247,7 +258,6 @@ fun SignaturePadDialog(
                         }
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        // Subtle baseline guide
                         drawLine(
                             color = Color(0xFFE2E8F0),
                             start = Offset(size.width * 0.08f, size.height * 0.78f),
@@ -307,129 +317,374 @@ fun SignaturePadDialog(
     )
 }
 
+/**
+ * Adobe-Scan-Style Interactive 4-Corner Document Edge & Perspective Correction Dialog.
+ * Supports dragging all 4 corners smoothly with your finger + 1-tap Auto Detect + Full Frame reset.
+ */
 @Composable
-fun CropPageDialog(
+fun QuadCropDialog(
     pal: SmartPdfPalette,
     s: SmartPdfStrings,
     page: DocPage,
+    showScanNextButton: Boolean = false,
     onDismiss: () -> Unit,
-    onApply: (CropRect) -> Unit
+    onApply: (DocQuad) -> Unit,
+    onApplyAndScanNext: ((DocQuad) -> Unit)? = null
 ) {
     val ctx = LocalContext.current
-    var left by remember(page.id) { mutableFloatStateOf(page.crop.left) }
-    var top by remember(page.id) { mutableFloatStateOf(page.crop.top) }
-    var right by remember(page.id) { mutableFloatStateOf(page.crop.right) }
-    var bottom by remember(page.id) { mutableFloatStateOf(page.crop.bottom) }
+    val scope = rememberCoroutineScope()
+    val initQuad = remember(page.id) { page.effectiveQuad() }
+    var tl by remember(page.id) { mutableStateOf(initQuad.tl) }
+    var tr by remember(page.id) { mutableStateOf(initQuad.tr) }
+    var br by remember(page.id) { mutableStateOf(initQuad.br) }
+    var bl by remember(page.id) { mutableStateOf(initQuad.bl) }
+    var activeCorner by remember { mutableIntStateOf(-1) } // 0=TL, 1=TR, 2=BR, 3=BL
+    var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
+    var detecting by remember { mutableStateOf(false) }
 
-    var previewBmp by remember(page.id) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(page.id) {
+    var previewBmp by remember(page.id, page.rotationDeg) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(page.id, page.rotationDeg) {
         previewBmp = withContext(Dispatchers.IO) {
             ImageAndPdfEngine.renderProcessedPage(
-                ctx,
-                page.copy(crop = CropRect(), hasSignature = false),
-                700
+                ctx = ctx,
+                page = page.copy(filter = ScanFilter.ORIGINAL, hasSignature = false),
+                maxDimPx = 900,
+                applyQuad = false
             )
         }
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(s.cropTitle, fontWeight = FontWeight.Bold) },
+        title = { Text(s.quadCropTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(210.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val bmp = previewBmp
-                    if (bmp != null && !bmp.isRecycled) {
-                        val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1)).coerceIn(0.45f, 2.2f)
-                        Box(modifier = Modifier.aspectRatio(ratio)) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = null,
-                                contentScale = ContentScale.FillBounds,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val cl = left.coerceIn(0f, 0.85f) * size.width
-                                val ct = top.coerceIn(0f, 0.85f) * size.height
-                                val cr = right.coerceIn(left + 0.10f, 1f) * size.width
-                                val cb = bottom.coerceIn(top + 0.10f, 1f) * size.height
-                                val dim = Color.Black.copy(alpha = 0.52f)
-                                drawRect(dim, Offset.Zero, Size(size.width, ct))
-                                drawRect(dim, Offset(0f, cb), Size(size.width, size.height - cb))
-                                drawRect(dim, Offset(0f, ct), Size(cl, cb - ct))
-                                drawRect(dim, Offset(cr, ct), Size(size.width - cr, cb - ct))
-                                drawRect(
-                                    color = pal.accent,
-                                    topLeft = Offset(cl, ct),
-                                    size = Size(cr - cl, cb - ct),
-                                    style = Stroke(width = 3.5f)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(s.quadCropHint, color = pal.sub, fontSize = 11.sp, lineHeight = 16.sp)
+                // Always LTR inside image geometry box so touch X matches Canvas X in both AR & EN!
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(320.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF070D16)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val bmp = previewBmp
+                        if (bmp != null && !bmp.isRecycled) {
+                            val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1)).coerceIn(0.45f, 2.0f)
+                            Box(
+                                modifier = Modifier
+                                    .aspectRatio(ratio)
+                                    .onSizeChanged { boxSize = it }
+                                    .pointerInput(page.id) {
+                                        detectDragGestures(
+                                            onDragStart = { pos ->
+                                                val w = boxSize.width.coerceAtLeast(1).toFloat()
+                                                val h = boxSize.height.coerceAtLeast(1).toFloat()
+                                                val pts = listOf(tl, tr, br, bl)
+                                                var bestIdx = -1
+                                                var bestDist = Float.MAX_VALUE
+                                                pts.forEachIndexed { idx, p ->
+                                                    val d = hypot(pos.x - p.x * w, pos.y - p.y * h)
+                                                    if (d < bestDist) {
+                                                        bestDist = d
+                                                        bestIdx = idx
+                                                    }
+                                                }
+                                                activeCorner = if (bestDist <= 140f) bestIdx else -1
+                                            },
+                                            onDrag = { change, _ ->
+                                                if (activeCorner < 0) return@detectDragGestures
+                                                change.consume()
+                                                val w = boxSize.width.coerceAtLeast(1).toFloat()
+                                                val h = boxSize.height.coerceAtLeast(1).toFloat()
+                                                val nx = (change.position.x / w).coerceIn(0f, 1f)
+                                                val ny = (change.position.y / h).coerceIn(0f, 1f)
+                                                val np = NormPoint(nx, ny)
+                                                when (activeCorner) {
+                                                    0 -> tl = np
+                                                    1 -> tr = np
+                                                    2 -> br = np
+                                                    3 -> bl = np
+                                                }
+                                            },
+                                            onDragEnd = { activeCorner = -1 },
+                                            onDragCancel = { activeCorner = -1 }
+                                        )
+                                    }
+                            ) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = Modifier.fillMaxSize()
                                 )
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val p0 = Offset(tl.x * size.width, tl.y * size.height)
+                                    val p1 = Offset(tr.x * size.width, tr.y * size.height)
+                                    val p2 = Offset(br.x * size.width, br.y * size.height)
+                                    val p3 = Offset(bl.x * size.width, bl.y * size.height)
+
+                                    val polyPath = Path().apply {
+                                        moveTo(p0.x, p0.y)
+                                        lineTo(p1.x, p1.y)
+                                        lineTo(p2.x, p2.y)
+                                        lineTo(p3.x, p3.y)
+                                        close()
+                                    }
+                                    // Semi-transparent cyan highlight fill + crisp glowing border
+                                    drawPath(polyPath, color = Color(0xFF0EA5E9).copy(alpha = 0.14f))
+                                    drawPath(
+                                        polyPath,
+                                        color = Color(0xFF38BDF8),
+                                        style = Stroke(width = 5f, join = StrokeJoin.Round)
+                                    )
+                                    // Draw 4 draggable corner handles
+                                    listOf(p0, p1, p2, p3).forEachIndexed { idx, pt ->
+                                        val isActive = activeCorner == idx
+                                        val outerR = if (isActive) 28f else 20f
+                                        drawCircle(
+                                            color = if (isActive) Color(0xFFF59E0B) else Color(0xFF0EA5E9),
+                                            radius = outerR,
+                                            center = pt
+                                        )
+                                        drawCircle(
+                                            color = Color.White,
+                                            radius = outerR - 6f,
+                                            center = pt
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                // Quick trim presets
+                // Auto Detect & Full Frame quick buttons
                 Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    FilterChip(
-                        selected = CropRect(left, top, right, bottom).isFull,
-                        onClick = { left = 0f; top = 0f; right = 1f; bottom = 1f },
-                        label = { Text(s.resetCrop, fontSize = 11.sp) }
-                    )
-                    FilterChip(
-                        selected = false,
-                        onClick = { left = 0.06f; top = 0.06f; right = 0.94f; bottom = 0.94f },
-                        label = { Text("90%", fontSize = 11.sp) }
-                    )
-                    FilterChip(
-                        selected = false,
-                        onClick = { left = 0.12f; top = 0.12f; right = 0.88f; bottom = 0.88f },
-                        label = { Text("75%", fontSize = 11.sp) }
-                    )
+                    OutlinedButton(
+                        enabled = !detecting,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        onClick = {
+                            detecting = true
+                            scope.launch {
+                                val detected = withContext(Dispatchers.IO) {
+                                    ImageAndPdfEngine.detectDocumentQuad(ctx, page.imageFileName, page.safeRotation())
+                                }
+                                tl = detected.tl; tr = detected.tr; br = detected.br; bl = detected.bl
+                                detecting = false
+                                if (!detected.isFull) {
+                                    Toast.makeText(ctx, s.autoDetectedToast, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.AutoFixHigh, null, tint = pal.amber, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(s.autoDetectBtn, fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        onClick = {
+                            tl = NormPoint(0f, 0f)
+                            tr = NormPoint(1f, 0f)
+                            br = NormPoint(1f, 1f)
+                            bl = NormPoint(0f, 1f)
+                        }
+                    ) {
+                        Text(s.fullFrameBtn, fontSize = 12.sp, maxLines = 1)
+                    }
                 }
-
-                CropSliderRow(s.cropTop, top, 0f..0.45f) { top = it.coerceAtMost(bottom - 0.12f) }
-                CropSliderRow(s.cropBottom, 1f - bottom, 0f..0.45f) { bottom = (1f - it).coerceAtLeast(top + 0.12f) }
-                CropSliderRow(s.cropLeft, left, 0f..0.45f) { left = it.coerceAtMost(right - 0.12f) }
-                CropSliderRow(s.cropRight, 1f - right, 0f..0.45f) { right = (1f - it).coerceAtLeast(left + 0.12f) }
             }
         },
         confirmButton = {
-            Button(
-                colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
-                onClick = { onApply(CropRect(left, top, right, bottom).normalized()) }
-            ) { Text(s.save) }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (showScanNextButton && onApplyAndScanNext != null) {
+                    OutlinedButton(
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        onClick = { onApplyAndScanNext(DocQuad(tl, tr, br, bl).sanitized()) }
+                    ) { Text(s.saveAndNextPage, fontSize = 12.sp) }
+                }
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                    shape = RoundedCornerShape(12.dp),
+                    onClick = { onApply(DocQuad(tl, tr, br, bl).sanitized()) }
+                ) { Text(s.save) }
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(s.cancel) } }
     )
 }
 
+/**
+ * Interactive Drag-Anywhere Signature Placer:
+ * Lets the user drag their handwritten signature smoothly with their finger to ANY spot on the page
+ * and resize it from 14% to 58% of page width with live visual preview.
+ */
 @Composable
-private fun CropSliderRow(
-    label: String,
-    value: Float,
-    range: ClosedFloatingPointRange<Float>,
-    onChange: (Float) -> Unit
+fun SignaturePlacementDialog(
+    pal: SmartPdfPalette,
+    s: SmartPdfStrings,
+    page: DocPage,
+    signatureVersion: Int,
+    onDismiss: () -> Unit,
+    onRedrawSignature: () -> Unit,
+    onApply: (Float, Float, Float) -> Unit
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, fontSize = 11.sp, modifier = Modifier.width(74.dp))
-        Slider(
-            value = value.coerceIn(range),
-            onValueChange = onChange,
-            valueRange = range,
-            modifier = Modifier.weight(1f)
-        )
+    val ctx = LocalContext.current
+    val density = LocalDensity.current
+    var cx by remember(page.id) { mutableFloatStateOf(page.safeSigX()) }
+    var cy by remember(page.id) { mutableFloatStateOf(page.safeSigY()) }
+    var widthFrac by remember(page.id) { mutableFloatStateOf(page.safeSigWidth()) }
+    var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
+
+    var pageBmp by remember(page.id, page.filter, page.rotationDeg, page.quad) { mutableStateOf<Bitmap?>(null) }
+    var sigBmp by remember(signatureVersion) { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(page.id, page.filter, page.rotationDeg, page.quad, signatureVersion) {
+        withContext(Dispatchers.IO) {
+            val p = ImageAndPdfEngine.renderProcessedPage(ctx, page.copy(hasSignature = false), 850, null)
+            val sig = ImageAndPdfEngine.loadSignatureBitmap(ctx)
+            withContext(Dispatchers.Main) {
+                pageBmp = p
+                sigBmp = sig
+            }
+        }
     }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(s.moveSignTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(s.moveSignHint, color = pal.sub, fontSize = 11.sp, lineHeight = 16.sp)
+                // Always LTR inside page geometry so drag delta X matches pixel X in both AR & EN!
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(310.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF070D16)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val pBmp = pageBmp
+                        val sBmp = sigBmp
+                        if (pBmp != null && !pBmp.isRecycled) {
+                            val ratio = (pBmp.width.toFloat() / pBmp.height.coerceAtLeast(1)).coerceIn(0.45f, 2.0f)
+                            Box(
+                                modifier = Modifier
+                                    .aspectRatio(ratio)
+                                    .onSizeChanged { boxSize = it }
+                                    .pointerInput(page.id) {
+                                        detectDragGestures { change, dragAmount ->
+                                            change.consume()
+                                            val w = boxSize.width.coerceAtLeast(1).toFloat()
+                                            val h = boxSize.height.coerceAtLeast(1).toFloat()
+                                            cx = (cx + dragAmount.x / w).coerceIn(0.08f, 0.92f)
+                                            cy = (cy + dragAmount.y / h).coerceIn(0.06f, 0.94f)
+                                        }
+                                    }
+                            ) {
+                                Image(
+                                    bitmap = pBmp.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                if (sBmp != null && !sBmp.isRecycled && boxSize.width > 1) {
+                                    val sigPxW = (boxSize.width * widthFrac).coerceIn(48f, boxSize.width * 0.72f)
+                                    val sigAspect = sBmp.height.toFloat() / sBmp.width.coerceAtLeast(1).toFloat()
+                                    val sigPxH = (sigPxW * sigAspect).coerceAtMost(boxSize.height * 0.35f)
+                                    val leftPx = (cx * boxSize.width - sigPxW / 2f).coerceIn(0f, (boxSize.width - sigPxW).coerceAtLeast(0f))
+                                    val topPx = (cy * boxSize.height - sigPxH / 2f).coerceIn(0f, (boxSize.height - sigPxH).coerceAtLeast(0f))
+                                    val wDp = with(density) { sigPxW.toDp() }
+                                    val hDp = with(density) { sigPxH.toDp() }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
+                                            .size(wDp, hDp)
+                                            .border(1.5.dp, Color(0xFF0EA5E9), RoundedCornerShape(6.dp))
+                                            .background(Color(0xFF0EA5E9).copy(alpha = 0.10f), RoundedCornerShape(6.dp))
+                                    ) {
+                                        Image(
+                                            bitmap = sBmp.asImageBitmap(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Size slider
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(s.signSizeLabel, color = pal.sub, fontSize = 12.sp)
+                    Spacer(Modifier.width(8.dp))
+                    Slider(
+                        value = widthFrac,
+                        onValueChange = { widthFrac = it },
+                        valueRange = 0.14f..0.58f,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("${(widthFrac * 100).roundToInt()}%", color = pal.text, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+
+                // Quick alignment presets + Redraw button
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = false,
+                        onClick = { cx = 0.78f; cy = 0.88f },
+                        label = { Text(SignatureAnchor.BOTTOM_RIGHT.label(s.en), fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = { cx = 0.50f; cy = 0.88f },
+                        label = { Text(SignatureAnchor.BOTTOM_CENTER.label(s.en), fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = { cx = 0.22f; cy = 0.88f },
+                        label = { Text(SignatureAnchor.BOTTOM_LEFT.label(s.en), fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = onRedrawSignature,
+                        label = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Draw, null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(s.signaturePad, fontSize = 11.sp)
+                            }
+                        }
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                onClick = { onApply(cx, cy, widthFrac) }
+            ) { Text(s.save) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(s.cancel) } }
+    )
 }
 
 @Composable
@@ -527,7 +782,6 @@ fun PinLockScreen(
                 }
             }
 
-            // Always LTR for numeric keypad 1-2-3
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 val rows = listOf(
                     listOf("1", "2", "3"),

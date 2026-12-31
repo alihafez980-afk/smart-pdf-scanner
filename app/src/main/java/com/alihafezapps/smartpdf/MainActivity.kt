@@ -38,11 +38,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MergeType
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Draw
@@ -50,7 +53,6 @@ import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Policy
@@ -351,6 +353,7 @@ private fun SmartPdfAppRoot(
     var library by remember { mutableStateOf(ScanStore.loadLibrary(ctx)) }
     var tab by remember { mutableIntStateOf(0) }
     var openDocId by remember { mutableStateOf<String?>(null) }
+    var autoOpenQuadForPageId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var signatureVersion by remember { mutableIntStateOf(0) }
 
@@ -366,6 +369,14 @@ private fun SmartPdfAppRoot(
     var galleryTargetAppend by remember { mutableStateOf(false) }
     var pendingExportDoc by remember { mutableStateOf<ScannedDoc?>(null) }
 
+    // Hygiene: remove stale shared PDFs/captures and orphan page images on app startup
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            ImageAndPdfEngine.cleanupTempCaches(ctx, forceAll = false)
+            ImageAndPdfEngine.cleanupOrphanPages(ctx, library)
+        }
+    }
+
     fun persist(next: SmartPdfLibrary) {
         library = next
         ScanStore.saveLibrary(ctx, next)
@@ -376,17 +387,33 @@ private fun SmartPdfAppRoot(
         return if (en) "$prefixEn $stamp" else "$prefixAr $stamp"
     }
 
-    fun addOrAppendPages(files: List<String>, appendToOpen: Boolean, folderId: String = FolderCatalog.GENERAL, customTitle: String? = null) {
-        if (files.isEmpty()) return
+    fun addOrAppendPages(
+        files: List<String>,
+        appendToOpen: Boolean,
+        folderId: String = FolderCatalog.GENERAL,
+        customTitle: String? = null,
+        quadsByFile: Map<String, DocQuad> = emptyMap(),
+        targetOpenDocId: String? = openDocId
+    ): List<DocPage> {
+        if (files.isEmpty()) return emptyList()
         val defFilter = ScanStore.defaultFilter(ctx)
-        val newPages = files.map { fn -> DocPage(imageFileName = fn, filter = defFilter) }
-        val openId = openDocId
-        if (appendToOpen && openId != null) {
+        val newPages = files.map { fn ->
+            val q = quadsByFile[fn] ?: DocQuad.FULL
+            DocPage(
+                imageFileName = fn,
+                filter = defFilter,
+                crop = q.boundingCropRect(),
+                quad = q
+            )
+        }
+        val effectiveOpenId = targetOpenDocId?.takeIf { id -> library.docs.any { it.id == id } }
+        if (appendToOpen && effectiveOpenId != null) {
             val nextDocs = library.docs.map { d ->
-                if (d.id == openId) d.copy(pages = d.pages + newPages, updatedAtMillis = System.currentTimeMillis())
+                if (d.id == effectiveOpenId) d.copy(pages = d.pages + newPages, updatedAtMillis = System.currentTimeMillis())
                 else d
             }
             persist(library.copy(docs = nextDocs))
+            openDocId = effectiveOpenId
         } else {
             val created = ScannedDoc(
                 title = customTitle ?: defaultDocTitle(),
@@ -398,27 +425,71 @@ private fun SmartPdfAppRoot(
             persist(library.copy(docs = listOf(created) + library.docs))
             openDocId = created.id
         }
+        return newPages
     }
 
-    // 1. Camera capture launcher
+    // 1. Camera capture launcher (process-death safe + Adobe-Scan automatic document edge detection)
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        val file = pendingCameraFile
+        val savedState = ScanStore.consumePendingCameraState(ctx)
+        val file = pendingCameraFile ?: savedState?.filePath?.let { File(it) }
+        val target = if (pendingCameraFile != null) {
+            pendingCameraTarget
+        } else {
+            runCatching { CameraTarget.valueOf(savedState?.targetName ?: "") }.getOrDefault(CameraTarget.NEW_DOC)
+        }
+        val targetDocId = openDocId ?: savedState?.openDocId
         pendingCameraFile = null
+
         if (!ok || file == null) {
             runCatching { file?.delete() }
             return@rememberLauncherForActivityResult
         }
         busy = true
         scope.launch {
-            val imported = withContext(Dispatchers.IO) { ImageAndPdfEngine.importImageFromFile(ctx, file) }
+            val autoDetect = ScanStore.isAutoDetectEdgesEnabled(ctx)
+            val result = withContext(Dispatchers.IO) {
+                val imported = ImageAndPdfEngine.importImageFromFile(ctx, file) ?: return@withContext null
+                val quad = if (autoDetect && (target == CameraTarget.NEW_DOC || target == CameraTarget.APPEND_OPEN_DOC)) {
+                    ImageAndPdfEngine.detectDocumentQuad(ctx, imported)
+                } else {
+                    DocQuad.FULL
+                }
+                imported to quad
+            }
             busy = false
-            if (imported == null) {
+            if (result == null) {
                 Toast.makeText(ctx, s.importFailed, Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            when (pendingCameraTarget) {
-                CameraTarget.NEW_DOC -> addOrAppendPages(listOf(imported), appendToOpen = false)
-                CameraTarget.APPEND_OPEN_DOC -> addOrAppendPages(listOf(imported), appendToOpen = true)
+            val (imported, detectedQuad) = result
+            when (target) {
+                CameraTarget.NEW_DOC -> {
+                    val created = addOrAppendPages(
+                        files = listOf(imported),
+                        appendToOpen = false,
+                        quadsByFile = mapOf(imported to detectedQuad)
+                    )
+                    if (autoDetect && created.isNotEmpty()) {
+                        autoOpenQuadForPageId = created.first().id
+                        if (!detectedQuad.isFull) {
+                            Toast.makeText(ctx, s.autoDetectedToast, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                CameraTarget.APPEND_OPEN_DOC -> {
+                    val created = addOrAppendPages(
+                        files = listOf(imported),
+                        appendToOpen = true,
+                        quadsByFile = mapOf(imported to detectedQuad),
+                        targetOpenDocId = targetDocId
+                    )
+                    if (autoDetect && created.isNotEmpty()) {
+                        autoOpenQuadForPageId = created.first().id
+                        if (!detectedQuad.isFull) {
+                            Toast.makeText(ctx, s.autoDetectedToast, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
                 CameraTarget.ID_FRONT -> {
                     idFrontFile?.let { ImageAndPdfEngine.deletePageFiles(ctx, listOf(it)) }
                     idFrontFile = imported
@@ -435,9 +506,12 @@ private fun SmartPdfAppRoot(
         val (file, uri) = ImageAndPdfEngine.createCameraCaptureUri(ctx)
         pendingCameraFile = file
         pendingCameraTarget = target
+        ScanStore.savePendingCameraState(ctx, file.absolutePath, target.name, openDocId)
         onSuppressRelockOnce()
         runCatching { cameraLauncher.launch(uri) }.onFailure {
             pendingCameraFile = null
+            ScanStore.consumePendingCameraState(ctx)
+            runCatching { file.delete() }
             Toast.makeText(ctx, s.noCameraApp, Toast.LENGTH_SHORT).show()
         }
     }
@@ -448,14 +522,25 @@ private fun SmartPdfAppRoot(
         busy = true
         val append = galleryTargetAppend
         scope.launch {
-            val imported = withContext(Dispatchers.IO) {
-                uris.take(40).mapNotNull { ImageAndPdfEngine.importImageFromUri(ctx, it) }
+            val autoDetect = ScanStore.isAutoDetectEdgesEnabled(ctx)
+            val importedPairs = withContext(Dispatchers.IO) {
+                uris.take(40).mapNotNull { uri ->
+                    val fn = ImageAndPdfEngine.importImageFromUri(ctx, uri) ?: return@mapNotNull null
+                    val q = if (autoDetect) ImageAndPdfEngine.detectDocumentQuad(ctx, fn) else DocQuad.FULL
+                    fn to q
+                }
             }
             busy = false
-            if (imported.isEmpty()) {
+            if (importedPairs.isEmpty()) {
                 Toast.makeText(ctx, s.importFailed, Toast.LENGTH_SHORT).show()
             } else {
-                addOrAppendPages(imported, appendToOpen = append)
+                val files = importedPairs.map { it.first }
+                val quads = importedPairs.toMap()
+                val created = addOrAppendPages(files, appendToOpen = append, quadsByFile = quads)
+                if (autoDetect && created.size == 1 && !importedPairs.first().second.isFull) {
+                    autoOpenQuadForPageId = created.first().id
+                    Toast.makeText(ctx, s.autoDetectedToast, Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -570,6 +655,8 @@ private fun SmartPdfAppRoot(
             doc = openDoc,
             folders = library.customFolders,
             signatureVersion = signatureVersion,
+            autoOpenQuadForPageId = autoOpenQuadForPageId,
+            onConsumeAutoOpenQuad = { autoOpenQuadForPageId = null },
             onBack = { openDocId = null },
             onUpdateDoc = { updated ->
                 val next = library.docs.map { if (it.id == updated.id) updated else it }
@@ -749,8 +836,17 @@ private fun SmartPdfAppRoot(
     }
 
     if (showIdCardDialog) {
+        fun cancelIdCardDialog() {
+            val leftovers = listOfNotNull(idFrontFile, idBackFile)
+            if (leftovers.isNotEmpty()) {
+                ImageAndPdfEngine.deletePageFiles(ctx, leftovers)
+            }
+            idFrontFile = null
+            idBackFile = null
+            showIdCardDialog = false
+        }
         AlertDialog(
-            onDismissRequest = { showIdCardDialog = false },
+            onDismissRequest = { cancelIdCardDialog() },
             title = { Text(s.idCardTitle, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -815,7 +911,7 @@ private fun SmartPdfAppRoot(
                     }
                 ) { Text(s.createIdDoc) }
             },
-            dismissButton = { TextButton(onClick = { showIdCardDialog = false }) { Text(s.cancel) } }
+            dismissButton = { TextButton(onClick = { cancelIdCardDialog() }) { Text(s.cancel) } }
         )
     }
 
@@ -1304,7 +1400,7 @@ private fun PdfToolsTab(
             onClick = onImportPdfClick
         )
         ToolActionCard(
-            icon = Icons.Default.MergeType,
+            icon = Icons.AutoMirrored.Filled.MergeType,
             tint = pal.amber,
             title = s.mergePdfs,
             subtitle = if (docsCount >= 2) s.mergeHint
@@ -1397,6 +1493,8 @@ private fun SettingsTab(
     var defFilter by remember { mutableStateOf(ScanStore.defaultFilter(ctx)) }
     var defSize by remember { mutableStateOf(ScanStore.defaultPageSize(ctx)) }
     var defQuality by remember { mutableStateOf(ScanStore.defaultQuality(ctx)) }
+    var autoDetectEdges by remember { mutableStateOf(ScanStore.isAutoDetectEdgesEnabled(ctx)) }
+    var storageBytes by remember { mutableStateOf(ImageAndPdfEngine.totalStorageBytes(ctx)) }
     var showPinDialog by remember { mutableStateOf(false) }
     var verifyAction by remember { mutableStateOf<String?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
@@ -1440,6 +1538,18 @@ private fun SettingsTab(
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(s.scanDefaults, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.AutoFixHigh, null, tint = pal.accent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(s.autoDetectEdgesLabel, color = pal.text, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = autoDetectEdges,
+                        onCheckedChange = { enabled ->
+                            autoDetectEdges = enabled
+                            ScanStore.setAutoDetectEdgesEnabled(ctx, enabled)
+                        }
+                    )
+                }
                 Text(s.defaultFilterLabel, color = pal.sub, fontSize = 12.sp)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1487,11 +1597,27 @@ private fun SettingsTab(
                     Spacer(Modifier.width(8.dp))
                     Text(s.storageUsed, color = pal.sub, fontSize = 12.sp, modifier = Modifier.weight(1f))
                     Text(
-                        SmartPdfEngine.formatByteSize(ImageAndPdfEngine.totalStorageBytes(ctx), en),
+                        SmartPdfEngine.formatByteSize(storageBytes, en),
                         color = pal.text,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp
                     )
+                }
+                OutlinedButton(
+                    shape = RoundedCornerShape(12.dp),
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                ImageAndPdfEngine.cleanupTempCaches(ctx, forceAll = true)
+                            }
+                            storageBytes = ImageAndPdfEngine.totalStorageBytes(ctx)
+                            Toast.makeText(ctx, s.cleanCacheDone, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) {
+                    Icon(Icons.Default.DeleteSweep, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(s.cleanCacheBtn, fontSize = 12.sp)
                 }
             }
         }

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Crop
@@ -35,8 +36,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -53,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,6 +79,8 @@ fun DocumentEditorScreen(
     doc: ScannedDoc,
     folders: List<DocFolder>,
     signatureVersion: Int,
+    autoOpenQuadForPageId: String?,
+    onConsumeAutoOpenQuad: () -> Unit,
     onBack: () -> Unit,
     onUpdateDoc: (ScannedDoc) -> Unit,
     onDeletePageFile: (String) -> Unit,
@@ -88,7 +92,7 @@ fun DocumentEditorScreen(
     onOpenSignaturePad: () -> Unit
 ) {
     val ctx = LocalContext.current
-    var selectedIdx by remember(doc.id, doc.pages.size) {
+    var selectedIdx by remember(doc.id) {
         mutableIntStateOf(0.coerceAtMost((doc.pages.size - 1).coerceAtLeast(0)))
     }
     if (selectedIdx >= doc.pages.size && doc.pages.isNotEmpty()) {
@@ -97,8 +101,23 @@ fun DocumentEditorScreen(
     val currentPage = doc.pages.getOrNull(selectedIdx)
 
     var showRenameDialog by remember { mutableStateOf(false) }
-    var showCropDialog by remember { mutableStateOf(false) }
+    var showQuadDialog by remember { mutableStateOf(false) }
+    var quadOpenedFromAutoScan by remember { mutableStateOf(false) }
+    var showSignPlacementDialog by remember { mutableStateOf(false) }
+    var confirmDeletePageTarget by remember { mutableStateOf<DocPage?>(null) }
     var watermarkInput by remember(doc.id, doc.watermarkText) { mutableStateOf(doc.watermarkText) }
+
+    // Auto-focus newly scanned page and open Adobe-Scan 4-corner confirmation overlay!
+    LaunchedEffect(autoOpenQuadForPageId, doc.pages.size) {
+        val targetId = autoOpenQuadForPageId ?: return@LaunchedEffect
+        val idx = doc.pages.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            selectedIdx = idx
+            quadOpenedFromAutoScan = true
+            showQuadDialog = true
+            onConsumeAutoOpenQuad()
+        }
+    }
 
     fun updateCurrentPage(transform: (DocPage) -> DocPage) {
         if (currentPage == null) return
@@ -177,7 +196,7 @@ fun DocumentEditorScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Main live page preview
+            // Main live page preview (tap signature button or Move Signature to drag freely!)
             Card(
                 modifier = Modifier.fillMaxWidth().height(360.dp),
                 shape = RoundedCornerShape(20.dp),
@@ -257,7 +276,6 @@ fun DocumentEditorScreen(
                     }
                 }
 
-                // Add page via Camera
                 Surface(
                     onClick = onAddPageCamera,
                     shape = RoundedCornerShape(10.dp),
@@ -276,7 +294,6 @@ fun DocumentEditorScreen(
                     }
                 }
 
-                // Add page via Gallery
                 Surface(
                     onClick = onAddPageGallery,
                     shape = RoundedCornerShape(10.dp),
@@ -340,7 +357,7 @@ fun DocumentEditorScreen(
                     }
                 }
 
-                // Page editing actions (Rotate, Crop, Signature, Reorder, Share JPG, Delete)
+                // Page editing actions (Rotate, 4-Corner Perspective Crop, Signature + Drag Anywhere, Reorder, Share JPG, Delete)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
@@ -355,18 +372,29 @@ fun DocumentEditorScreen(
                             OutlinedButton(
                                 shape = RoundedCornerShape(12.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                onClick = { updateCurrentPage { it.copy(rotationDeg = (it.safeRotation() + 90) % 360) } }
+                                onClick = {
+                                    updateCurrentPage {
+                                        it.copy(
+                                            rotationDeg = (it.safeRotation() + 90) % 360,
+                                            quad = DocQuad.FULL,
+                                            crop = CropRect()
+                                        )
+                                    }
+                                }
                             ) {
-                                Icon(Icons.Default.RotateRight, null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.AutoMirrored.Filled.RotateRight, null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text(s.rotate90, fontSize = 12.sp)
                             }
                             OutlinedButton(
                                 shape = RoundedCornerShape(12.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                onClick = { showCropDialog = true }
+                                onClick = {
+                                    quadOpenedFromAutoScan = false
+                                    showQuadDialog = true
+                                }
                             ) {
-                                Icon(Icons.Default.Crop, null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Crop, null, tint = pal.accent, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text(s.cropBtn, fontSize = 12.sp)
                             }
@@ -377,8 +405,11 @@ fun DocumentEditorScreen(
                                     if (!ImageAndPdfEngine.hasSavedSignature(ctx)) {
                                         Toast.makeText(ctx, s.needSignatureFirst, Toast.LENGTH_SHORT).show()
                                         onOpenSignaturePad()
+                                    } else if (!currentPage.hasSignature) {
+                                        updateCurrentPage { it.copy(hasSignature = true) }
+                                        showSignPlacementDialog = true
                                     } else {
-                                        updateCurrentPage { it.copy(hasSignature = !it.hasSignature) }
+                                        updateCurrentPage { it.copy(hasSignature = false) }
                                     }
                                 }
                             ) {
@@ -402,19 +433,19 @@ fun DocumentEditorScreen(
                         }
 
                         if (currentPage.hasSignature) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.horizontalScroll(rememberScrollState())
+                            Button(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = pal.emerald.copy(alpha = 0.16f),
+                                    contentColor = pal.emerald
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                onClick = { showSignPlacementDialog = true }
                             ) {
-                                Text(s.signPosLabel, color = pal.sub, fontSize = 11.sp)
-                                SignatureAnchor.entries.forEach { anchor ->
-                                    FilterChip(
-                                        selected = currentPage.signatureAnchor == anchor,
-                                        onClick = { updateCurrentPage { it.copy(signatureAnchor = anchor) } },
-                                        label = { Text(anchor.label(en), fontSize = 11.sp) }
-                                    )
-                                }
+                                Icon(Icons.Default.OpenWith, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(s.moveSignBtn, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                             }
                         }
 
@@ -451,15 +482,7 @@ fun DocumentEditorScreen(
                                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, modifier = Modifier.size(16.dp))
                                 }
                                 Spacer(Modifier.weight(1f))
-                                TextButton(
-                                    onClick = {
-                                        val removed = currentPage
-                                        val nextPages = doc.pages.filterNot { it.id == removed.id }
-                                        onUpdateDoc(doc.copy(pages = nextPages, updatedAtMillis = System.currentTimeMillis()))
-                                        onDeletePageFile(removed.imageFileName)
-                                        selectedIdx = selectedIdx.coerceAtMost((nextPages.size - 1).coerceAtLeast(0))
-                                    }
-                                ) {
+                                TextButton(onClick = { confirmDeletePageTarget = currentPage }) {
                                     Icon(Icons.Default.Delete, null, tint = pal.danger, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text(s.deletePage, color = pal.danger, fontSize = 12.sp)
@@ -574,16 +597,68 @@ fun DocumentEditorScreen(
         )
     }
 
-    if (showCropDialog && currentPage != null) {
-        CropPageDialog(
+    if (showQuadDialog && currentPage != null) {
+        QuadCropDialog(
             pal = pal,
             s = s,
             page = currentPage,
-            onDismiss = { showCropDialog = false },
-            onApply = { rect ->
-                updateCurrentPage { it.copy(crop = rect) }
-                showCropDialog = false
+            showScanNextButton = quadOpenedFromAutoScan,
+            onDismiss = { showQuadDialog = false },
+            onApply = { q ->
+                updateCurrentPage { it.copy(quad = q, crop = q.boundingCropRect()) }
+                showQuadDialog = false
+            },
+            onApplyAndScanNext = { q ->
+                updateCurrentPage { it.copy(quad = q, crop = q.boundingCropRect()) }
+                showQuadDialog = false
+                onAddPageCamera()
             }
+        )
+    }
+
+    if (showSignPlacementDialog && currentPage != null) {
+        SignaturePlacementDialog(
+            pal = pal,
+            s = s,
+            page = currentPage,
+            signatureVersion = signatureVersion,
+            onDismiss = { showSignPlacementDialog = false },
+            onRedrawSignature = {
+                showSignPlacementDialog = false
+                onOpenSignaturePad()
+            },
+            onApply = { sx, sy, sw ->
+                updateCurrentPage {
+                    it.copy(
+                        hasSignature = true,
+                        sigCenterX = sx,
+                        sigCenterY = sy,
+                        sigWidthFrac = sw
+                    )
+                }
+                showSignPlacementDialog = false
+            }
+        )
+    }
+
+    confirmDeletePageTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmDeletePageTarget = null },
+            title = { Text(s.deletePage, fontWeight = FontWeight.Bold) },
+            text = { Text(s.confirmDeletePage) },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.danger),
+                    onClick = {
+                        val nextPages = doc.pages.filterNot { it.id == target.id }
+                        onUpdateDoc(doc.copy(pages = nextPages, updatedAtMillis = System.currentTimeMillis()))
+                        onDeletePageFile(target.imageFileName)
+                        selectedIdx = selectedIdx.coerceAtMost((nextPages.size - 1).coerceAtLeast(0))
+                        confirmDeletePageTarget = null
+                    }
+                ) { Text(s.delete) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeletePageTarget = null }) { Text(s.cancel) } }
         )
     }
 }
